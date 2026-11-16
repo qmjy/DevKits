@@ -50,7 +50,8 @@ public class FileReceiveFrame extends DKAbstractFrame {
     private final Map<Integer, Integer> taskRowMap = new ConcurrentHashMap<>();
 
     public FileReceiveFrame() {
-        super(DKSysUIUtil.getLocale("FILE_RECEIVE_FRAME_TITLE"), 0.55f);
+        // 多一列「已上传」，窗口加宽一些，避免表格出现横向滚动
+        super(DKSysUIUtil.getLocale("FILE_RECEIVE_FRAME_TITLE"), 0.72f, 0.55f);
         initUI(getDKPane());
         initListener();
         startServer();
@@ -103,7 +104,7 @@ public class FileReceiveFrame extends DKAbstractFrame {
         cancelItem = new JMenuItem(DKSysUIUtil.getLocale("FILE_RECEIVE_CANCEL"));
         cancelItem.addActionListener(e -> {
             TransferTask t = getSelectedTask();
-            if (t != null) t.cancel();
+            if (t != null) receiveServer.cancelTask(t.getId());
         });
         taskPopupMenu.add(cancelItem);
 
@@ -126,7 +127,7 @@ public class FileReceiveFrame extends DKAbstractFrame {
             DKSysUIUtil.enableRightClickSelect(e, taskTable);
             TransferTask t = getSelectedTask();
             boolean received = t != null && t.getStatus() == TransferTask.Status.DONE && t.getFile() != null;
-            boolean canCancel = t != null && (t.getStatus() == TransferTask.Status.TRANSFERRING || t.getStatus() == TransferTask.Status.PAUSED);
+            boolean canCancel = t != null && t.getStatus() == TransferTask.Status.TRANSFERRING;
             openFileItem.setEnabled(received);
             openFolderItem.setEnabled(received);
             cancelItem.setEnabled(canCancel);
@@ -194,11 +195,12 @@ public class FileReceiveFrame extends DKAbstractFrame {
                 "ID",
                 DKSysUIUtil.getLocale("FILE_RECEIVE_TABLE_FILE"),
                 DKSysUIUtil.getLocale("FILE_RECEIVE_TABLE_SIZE"),
+                DKSysUIUtil.getLocale("FILE_RECEIVE_TABLE_RECEIVED"),
                 DKSysUIUtil.getLocale("FILE_RECEIVE_TABLE_PROGRESS"),
                 DKSysUIUtil.getLocale("FILE_RECEIVE_TABLE_STATUS")}) {
             @Override
             public Class<?> getColumnClass(int columnIndex) {
-                return columnIndex == 3 ? Float.class : String.class;
+                return columnIndex == 4 ? Float.class : String.class;
             }
             @Override
             public boolean isCellEditable(int rowIndex, int columnIndex) {
@@ -209,7 +211,11 @@ public class FileReceiveFrame extends DKAbstractFrame {
         taskTable.setRowHeight(26);
         taskTable.setDefaultRenderer(Float.class, new ProgressBarRenderer());
         taskTable.removeColumn(taskTable.getColumn("ID"));
-        taskTable.getColumnModel().getColumn(2).setPreferredWidth(120);
+        // 视图索引（ID 已隐藏）：0 文件名 / 1 大小 / 2 已上传 / 3 进度 / 4 状态
+        taskTable.getColumnModel().getColumn(1).setPreferredWidth(100);
+        taskTable.getColumnModel().getColumn(2).setPreferredWidth(170);
+        taskTable.getColumnModel().getColumn(3).setPreferredWidth(140);
+        taskTable.getColumnModel().getColumn(4).setPreferredWidth(80);
         taskPane.add(BorderLayout.CENTER, new JScrollPane(taskTable));
         return taskPane;
     }
@@ -314,21 +320,30 @@ public class FileReceiveFrame extends DKAbstractFrame {
                         task.getId(),
                         task.getFileName(),
                         FileUtils.byteCountToDisplaySize(Math.max(0, task.getTotalSize())),
+                        getSizeText(task),
                         task.getProgress(),
                         getStatusText(task)});
             } else {
                 taskModel.setValueAt(FileUtils.byteCountToDisplaySize(Math.max(0, task.getTotalSize())), row, 2);
-                taskModel.setValueAt(task.getProgress(), row, 3);
-                taskModel.setValueAt(getStatusText(task), row, 4);
+                taskModel.setValueAt(getSizeText(task), row, 3);
+                taskModel.setValueAt(task.getProgress(), row, 4);
+                taskModel.setValueAt(getStatusText(task), row, 5);
             }
         }
         currentTasks = tasks;
     }
 
+    /** 已上传 / 总大小，两个数值同时展示，进度条另列保留 */
+    private String getSizeText(TransferTask task) {
+        long total = Math.max(0, task.getTotalSize());
+        long received = Math.max(0, Math.min(total, task.getReceivedSize()));
+        if (task.getStatus() == TransferTask.Status.DONE) received = total;
+        return FileUtils.byteCountToDisplaySize(received) + " / " + FileUtils.byteCountToDisplaySize(total);
+    }
+
     private String getStatusText(TransferTask task) {
         return switch (task.getStatus()) {
             case TRANSFERRING -> DKSysUIUtil.getLocale("FILE_RECEIVE_STATUS_TRANSFERRING");
-            case PAUSED -> DKSysUIUtil.getLocale("FILE_RECEIVE_STATUS_PAUSED");
             case DONE -> DKSysUIUtil.getLocale("FILE_RECEIVE_STATUS_DONE");
             case FAILED -> DKSysUIUtil.getLocale("FILE_RECEIVE_STATUS_FAILED");
             case CANCELLED -> DKSysUIUtil.getLocale("FILE_RECEIVE_STATUS_CANCELLED");

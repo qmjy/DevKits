@@ -2,138 +2,808 @@
 <html lang="zh">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>DevKits 文件发送</title>
 <style>
   body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; margin: 0; background: #f5f6fa; color: #333; }
-  .wrap { padding: 16px; max-width: 640px; margin: 0 auto; }
+  .wrap { padding: 16px; max-width: 640px; margin: 0 auto; padding-bottom: 40px; }
   h2 { text-align: center; font-size: 20px; }
   #pick { display: block; width: 100%; box-sizing: border-box; padding: 18px; font-size: 17px;
           border: 2px dashed #4a90d9; border-radius: 12px; background: #fff; color: #4a90d9; }
+  .envtip { font-size: 12px; color: #a06a20; background: #fff7e8; border-radius: 8px;
+            padding: 8px 10px; margin-top: 10px; line-height: 1.6; display: none; }
   .item { background: #fff; border-radius: 10px; padding: 12px 14px; margin-top: 12px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
   .name { font-size: 15px; word-break: break-all; }
+  .fsize { color: #888; font-size: 13px; }
   .bar-wrap { background: #e8e8e8; border-radius: 6px; height: 14px; margin-top: 8px; overflow: hidden; }
   .bar { height: 100%; width: 0%; background: #4a90d9; transition: width .2s; }
-  .pct { font-size: 13px; color: #888; margin-top: 4px; }
+  .pct { font-size: 13px; color: #666; margin-top: 6px; font-variant-numeric: tabular-nums; line-height: 1.6; }
+  .note { font-size: 12px; color: #999; margin-top: 4px; word-break: break-all; }
   .done .bar { background: #67c23a; }
   .fail .bar { background: #e74c3c; }
-  .paused .bar { background: #f39c12; }
-  .foot { text-align: center; color: #aaa; font-size: 12px; margin-top: 16px; }
+  .fail .note { color: #c0392b; }
+  .waiting .bar { background: #f39c12; }
+  .logbar { display: flex; align-items: center; gap: 8px; margin-top: 18px; flex-wrap: wrap; }
+  .logbar button { font: inherit; font-size: 13px; padding: 8px 14px; border-radius: 8px;
+                   border: 1px solid #4a90d9; background: #fff; color: #4a90d9; }
+  .logbar button:active { background: #eaf2fb; }
+  .logbar .tip { font-size: 12px; color: #67c23a; }
+  .foot { text-align: center; color: #aaa; font-size: 12px; margin-top: 16px; line-height: 1.7; }
+  .diag { margin-top: 10px; font-size: 12px; color: #777; }
+  .diag summary { cursor: pointer; }
+  .diag pre { white-space: pre-wrap; word-break: break-all; background: #fff; border-radius: 8px;
+              padding: 10px; max-height: 260px; overflow: auto; font-size: 11px; line-height: 1.5;
+              -webkit-user-select: text; user-select: text; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <h2>发送文件到电脑</h2>
   <input type="file" id="pick" multiple>
+  <div class="envtip" id="envTip"></div>
   <div id="list"></div>
-  <div class="foot"><a href="https://github.com/qmjy/DevKits" target="_blank">DevKits</a> - 局域网文件传输</div>
+  <div class="logbar">
+    <button id="copyLog" type="button">复制日志</button>
+    <button id="clearLog" type="button">清空</button>
+    <span class="tip" id="copyTip"></span>
+  </div>
+  <details class="diag" id="diag">
+    <summary>诊断信息（上传失败或进度不动时可展开查看）</summary>
+    <pre id="log"></pre>
+  </details>
+  <div class="foot">
+    同一个文件支持断点续传<br>
+    <a href="https://github.com/qmjy/DevKits" target="_blank">DevKits</a> - 局域网文件传输
+  </div>
 </div>
+
 <script>
+(function () {
+  'use strict';
+
+  var MIN_CHUNK = 256 * 1024;        // 最慢链路也要几秒能看到一次推进
+  var MAX_CHUNK = 8 * 1024 * 1024;
+  var FIRST_CHUNK = 512 * 1024;      // 首片保守，测出速度后自动放大
+  var TARGET_CHUNK_MS = 8000;        // 每片目标耗时，据此自适应分片大小
+  var POLL_MS = 1200;                // 上传中轮询服务端已落盘字节
+  var STALL_MS = 45000;              // 45 秒无任何进展才判定卡死（不再固定 120 秒）
+  var SAMPLE_SIZE = 64 * 1024;
+  var MAX_RETRY = 30;
+  var STATUS_TIMEOUT_MS = 10000;
+  var LOG_MAX_LINES = 400;
+
   var pick = document.getElementById('pick');
   var list = document.getElementById('list');
-  pick.addEventListener('change', function () {
-    var files = pick.files;
+  var envTip = document.getElementById('envTip');
+  var logEl = document.getElementById('log');
+  var diag = document.getElementById('diag');
+  var copyBtn = document.getElementById('copyLog');
+  var clearBtn = document.getElementById('clearLog');
+  var copyTip = document.getElementById('copyTip');
+  var queue = Promise.resolve();
+  var lastResponse = '';
+  var logLines = [];
+
+  function log(msg) {
+    try {
+      var stamp = new Date().toLocaleTimeString();
+      logLines.push('[' + stamp + '] ' + msg);
+      if (logLines.length > LOG_MAX_LINES) logLines = logLines.slice(-LOG_MAX_LINES);
+      logEl.textContent = logLines.join('\n');
+      logEl.scrollTop = logEl.scrollHeight;
+      if (typeof console !== 'undefined' && console.log) console.log('[DevKits] ' + msg);
+    } catch (e) {}
+  }
+
+  function isIOS() {
+    return /iP(hone|od|ad)/.test(navigator.userAgent) ||
+           (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  }
+  function inWeChat() { return /MicroMessenger/i.test(navigator.userAgent); }
+
+  function showEnvTip() {
+    var messages = [];
+    if (inWeChat()) messages.push('当前在微信内置浏览器，建议点右上角「···」选择「在 Safari 中打开」再上传。');
+    if (isIOS()) messages.push('上传期间请保持本页面在前台，切后台或锁屏会暂停传输。');
+    if (messages.length) { envTip.innerHTML = messages.join('<br>'); envTip.style.display = 'block'; }
+  }
+
+  /* ------------------------------- 工具 ------------------------------- */
+  function formatBytes(n) {
+    n = Number(n) || 0;
+    if (n < 1024) return n + ' B';
+    var units = ['KB', 'MB', 'GB', 'TB'];
+    var value = n / 1024;
     var i = 0;
-    var next = function () { if (i >= files.length) { pick.value = ''; } else { upload(files[i++], next); } };
-    next();
-  });
+    while (value >= 1024 && i < units.length - 1) { value /= 1024; i++; }
+    var digits = value >= 100 ? 0 : (value >= 10 ? 1 : 2);
+    return value.toFixed(digits) + ' ' + units[i];
+  }
 
-  /**
-   * 上传单个文件，支持断点续传
-   * - 正常上传：POST 整个文件，无额外头
-   * - 暂停重试：收到 418 响应后，每隔 2 秒用 Range 头重试续传
-   */
-  function upload(file, done) {
-    var div = document.createElement('div');
-    div.className = 'item';
-    div.innerHTML = '<div class="name"></div><div class="bar-wrap"><div class="bar"></div></div><div class="pct"></div>';
-    div.querySelector('.name').textContent = file.name;
-    list.appendChild(div);
-    var bar = div.querySelector('.bar');
-    var pct = div.querySelector('.pct');
-    var update = function (loaded, total, text) {
-      var p = total > 0 ? Math.min(100, Math.round(loaded * 100 / total)) : 0;
-      bar.style.width = p + '%';
-      pct.textContent = text + ' ' + p + '%';
-    };
+  /** 大文件也要能看到推进：1% 以下保留 2 位小数（1 GB 时每 1 MB 就是 0.1%） */
+  function percent(loaded, total) {
+    var v = total > 0 ? Math.max(0, Math.min(100, loaded * 100 / total)) : 100;
+    return v > 0 && v < 1 ? v.toFixed(2) : v.toFixed(1);
+  }
 
-    var currentLoaded = 0; // 已上传的累计字节数（含之前暂停的）
-    var retryTimer = null;
-
-    function doUpload(fromByte) {
-      var xhr = new XMLHttpRequest();
-      var url = '/upload?name=' + encodeURIComponent(file.name);
-      xhr.open('POST', url, true);
-      if (fromByte > 0) {
-        // 断点续传：告诉服务端从 fromByte 开始写
-        xhr.setRequestHeader('Content-Range', 'bytes ' + fromByte + '-' + (file.size - 1) + '/' + file.size);
-      }
-      xhr.upload.onprogress = function (e) {
-        if (e.lengthComputable) {
-          var totalLoaded = fromByte + e.loaded;
-          currentLoaded = totalLoaded;
-          update(totalLoaded, file.size, '发送中');
-        }
-      };
-      xhr.onload = function () {
-        if (xhr.status === 200) {
-          // 真正完成
-          currentLoaded = file.size;
-          update(file.size, file.size, '完成');
-          div.classList.remove('paused');
-          div.classList.add('done');
-          done();
-        } else if (xhr.status === 418) {
-          // 服务端暂停了！响应体格式 "PAUSED:XXX"，XXX 是服务端已接收的字节数
-          var pausedAt = parsePaused(xhr.responseText);
-          currentLoaded = pausedAt; // 同步断点，避免网络重连时从过期位置重试
-          div.classList.add('paused');
-          update(pausedAt, file.size, '已暂停，等待恢复');
-          // 每隔 2 秒重试，带上断点
-          retryTimer = setTimeout(function () {
-            doUpload(pausedAt);
-          }, 2000);
-        } else if (xhr.status === 409) {
-          // 被取消
-          update(file.size, file.size, '已取消');
-          div.classList.add('fail');
-          done();
-        } else {
-          // 其他错误
-          update(file.size, file.size, '失败');
-          div.classList.add('fail');
-          done();
-        }
-      };
-      xhr.onerror = function () {
-        // 网络错误也视为暂停，自动重试
-        div.classList.add('paused');
-        update(currentLoaded, file.size, '网络中断，自动重连中');
-        retryTimer = setTimeout(function () {
-          doUpload(currentLoaded);
-        }, 2000);
-      };
-      // 发送：如果有断点，只发剩余部分；否则发整个文件
-      var blob = (fromByte > 0) ? file.slice(fromByte) : file;
-      xhr.send(blob);
+  /** 整个文件剩余完成时间；按时长自动切换粒度，短文案，读起来像倒计时 */
+  function remainText(seconds) {
+    if (!isFinite(seconds) || seconds < 0) return '';
+    var s = Math.round(seconds);
+    if (s < 60) return '剩 ' + Math.max(0, s) + ' 秒';
+    if (s < 3600) {
+      var m = Math.floor(s / 60), sec = s % 60;
+      return '剩 ' + m + ' 分' + (sec > 0 ? (sec < 10 ? '0' : '') + sec + ' 秒' : '');
     }
+    var h = Math.floor(s / 3600), mm = Math.round((s % 3600) / 60);
+    return '剩 ' + h + ' 小时' + (mm > 0 ? ' ' + mm + ' 分' : '');
+  }
 
-    doUpload(0);
+  function parseJson(text) {
+    try { return JSON.parse(text); } catch (e) { return null; }
+  }
 
-    // 如果页面被关闭，清理重试定时器
-    div.addEventListener('remove', function () {
-      if (retryTimer) clearTimeout(retryTimer);
+  function clamp(v, min, max) { return Math.max(min, Math.min(max, v)); }
+
+  /** 一律用 FileReader：iOS 上 Blob.arrayBuffer() 对 slice 结果并不可靠 */
+  function readBytes(blob) {
+    return new Promise(function (resolve) {
+      if (!blob || blob.size === 0) { resolve(new ArrayBuffer(0)); return; }
+      try {
+        var reader = new FileReader();
+        reader.onload = function () { resolve(reader.result); };
+        reader.onerror = function () { resolve(null); };
+        reader.onabort = function () { resolve(null); };
+        reader.readAsArrayBuffer(blob);
+      } catch (e) { resolve(null); }
     });
   }
 
-  /** 解析暂停响应体 "PAUSED:XXX" 中的断点字节数 */
-  function parsePaused(body) {
-    if (!body) return 0;
-    var idx = body.indexOf('PAUSED:');
-    if (idx < 0) return 0;
-    var num = parseInt(body.substring(idx + 7), 10);
-    return isNaN(num) ? 0 : num;
+  /** 老版 WebKit 没有 Math.imul，缺它会导致整段上传脚本抛异常 */
+  function imul(a, b) {
+    if (Math.imul) return Math.imul(a, b);
+    var ah = (a >>> 16) & 0xffff, al = a & 0xffff;
+    var bh = (b >>> 16) & 0xffff, bl = b & 0xffff;
+    return ((al * bl) + (((ah * bl + al * bh) << 16) >>> 0)) | 0;
   }
+
+  /** 首尾各取样 64 KiB 做 FNV-1a 指纹，用来判断「是不是同一个文件」 */
+  function fingerprint(file) {
+    return Promise.resolve().then(function () {
+      var head = file.slice(0, Math.min(SAMPLE_SIZE, file.size));
+      var tail = file.size > SAMPLE_SIZE ? file.slice(file.size - SAMPLE_SIZE) : file.slice(0, 0);
+      return Promise.all([readBytes(head), readBytes(tail)]);
+    }).then(function (buffers) {
+      var hash = 0x811c9dc5;
+      function mix(buffer) {
+        if (!buffer) return;
+        var bytes = new Uint8Array(buffer);
+        for (var i = 0; i < bytes.length; i++) {
+          hash = imul(hash ^ bytes[i], 0x01000193) >>> 0;
+        }
+      }
+      mix(buffers[0]);
+      mix(buffers[1]);
+      return ('00000000' + hash.toString(16)).slice(-8);
+    }, function (e) {
+      // 指纹只是续传用的身份线索，算不出来也要允许正常上传
+      log('文件指纹不可用，按名称+大小识别: ' + (e && e.message ? e.message : e));
+      return '';
+    });
+  }
+
+  /**
+   * 文件身份：名称 + 大小 + 内容指纹。刻意不使用 lastModified ——
+   * iOS 从「照片 / 文件」选择时该值每次都变，会让同一个文件永远无法命中断点。
+   */
+  function identityOf(file) {
+    return fingerprint(file).then(function (fp) {
+      return 'name=' + encodeURIComponent(file.name) +
+             '&size=' + file.size +
+             '&lm=1' +
+             // olm 仅用于让服务端找回旧版本（按 lastModified 命名）留下的半成品
+             '&olm=' + encodeURIComponent(String(file.lastModified || 0)) +
+             '&fp=' + encodeURIComponent(fp);
+    });
+  }
+
+  function httpRequest(options) {
+    return new Promise(function (resolve, reject) {
+      var xhr = new XMLHttpRequest();
+      try {
+        xhr.open(options.method, options.url, true);
+      } catch (e) { reject(new Error('open: ' + e.message)); return; }
+      if (options.timeout) {
+        xhr.timeout = options.timeout;
+        xhr.ontimeout = function () { reject(new Error('timeout')); };
+      }
+      if (options.headers) {
+        Object.keys(options.headers).forEach(function (key) {
+          // WebKit 会静默丢弃 Content-Range 等响应语义头，甚至抛异常；
+          // 区间信息已同时放进 URL 参数，这里失败不影响上传
+          try { xhr.setRequestHeader(key, options.headers[key]); } catch (e) {
+            log('请求头 ' + key + ' 被浏览器拒绝（已由 URL 参数兜底）');
+          }
+        });
+      }
+      if (options.onProgress && xhr.upload) xhr.upload.onprogress = options.onProgress;
+      if (options.onCreated) { try { options.onCreated(xhr); } catch (e) {} }
+      xhr.onload = function () { resolve(xhr); };
+      xhr.onerror = function () { reject(new Error('network')); };
+      xhr.onabort = function () { reject(new Error('abort')); };
+      try {
+        xhr.send(options.body === undefined ? null : options.body);
+      } catch (e) { reject(new Error('send: ' + e.message)); }
+    });
+  }
+
+  function brief(text) {
+    return String(text === null || text === undefined ? '' : text).slice(0, 160).replace(/\s+/g, ' ');
+  }
+
+  /**
+   * 向服务端查询真实断点；服务端只回答已接收字节数，不带任何暂停/恢复状态。
+   * quiet=true 时用于上传中的轮询，不写日志避免刷屏。
+   */
+  function queryOffset(query, quiet) {
+    return httpRequest({ method: 'GET', url: '/status?' + query + '&_=' + Date.now(),
+                         timeout: STATUS_TIMEOUT_MS })
+      .then(function (xhr) {
+        if (!quiet) {
+          lastResponse = 'HTTP ' + xhr.status + ' ' + brief(xhr.responseText);
+          log('断点查询 ' + lastResponse);
+        }
+        if (xhr.status !== 200) return { ok: false, offset: 0, total: 0, done: false };
+        var data = parseJson(xhr.responseText);
+        if (!data) return { ok: false, offset: 0, total: 0, done: false };
+        return {
+          ok: true,
+          offset: Math.max(0, Number(data.offset) || 0),
+          total: Math.max(0, Number(data.total) || 0),
+          done: !!data.done
+        };
+      }, function (e) {
+        if (!quiet) {
+          lastResponse = '断点查询网络失败: ' + e.message;
+          log(lastResponse);
+        }
+        return { ok: false, offset: 0, total: 0, done: false };
+      });
+  }
+
+  /* ------------------------------- 界面 ------------------------------- */
+  function createItem(file) {
+    var div = document.createElement('div');
+    div.className = 'item';
+    div.innerHTML = '<div class="name"><span class="fname"></span><span class="fsize"></span></div>' +
+                    '<div class="bar-wrap"><div class="bar"></div></div>' +
+                    '<div class="pct"></div><div class="note"></div>';
+    div.querySelector('.fname').textContent = file.name;
+    div.querySelector('.fsize').textContent = '（' + formatBytes(file.size) + '）';
+    list.appendChild(div);
+    var bar = div.querySelector('.bar');
+    var pct = div.querySelector('.pct');
+    var note = div.querySelector('.note');
+
+    return {
+      /**
+       * 一行紧凑展示：`33.9% · 350 MB / 1.03 GB · 5.2 MB/s · 剩 2 分 05 秒`
+       * text 只放状态词（续传中 / 完成 / 失败），发送中传空串，避免文字冗余。
+       */
+      update: function (loaded, total, text, speed, eta) {
+        var p = percent(loaded, total);
+        bar.style.width = parseFloat(p) + '%';
+        var head = text || '';
+        var line;
+        if (total <= 0) {
+          line = head || '完成';
+        } else if (loaded >= total) {
+          line = (head || '完成') + ' · ' + formatBytes(total);
+        } else {
+          var parts = [];
+          if (head) parts.push(head);
+          parts.push(p + '%');
+          parts.push(formatBytes(loaded) + ' / ' + formatBytes(total));
+          if (speed > 0) parts.push(formatBytes(speed) + '/s');
+          if (eta > 0) parts.push(remainText(eta));
+          line = parts.join(' · ');
+        }
+        pct.textContent = line;
+      },
+      note: function (text) { note.textContent = text || ''; },
+      setState: function (state) {
+        div.classList.remove('done', 'fail', 'waiting');
+        if (state) div.classList.add(state);
+      },
+      showLast: function (text) { pct.textContent = text; }
+    };
+  }
+
+  function openDiag() { if (diag) diag.open = true; }
+
+  /* ---------------------------- 分片续传 ---------------------------- */
+  /**
+   * 上传一片，并同时用 /status 轮询服务端已落盘字节。
+   *
+   * 为什么必须轮询：iPhone 上常见「请求体已完整落盘，但响应迟迟不回到页面」的情况，
+   * 只等 onload 会让每片都白等 45 秒超时，表现出来就是「进度几乎不动」。
+   * 只要服务端确认收到 end 之前的字节，就立刻进入下一片，完全不等响应。
+   */
+  function uploadChunk(ctx, from, end) {
+    return new Promise(function (resolve, reject) {
+      var expected = end - from;
+      var settled = false;
+      var xhrRef = null;
+      var pollTimer = null;
+      var watchdog = null;
+      var pollBusy = false;
+      var lastActivity = Date.now();
+
+      function cleanup() {
+        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+        if (watchdog) { clearInterval(watchdog); watchdog = null; }
+      }
+      function finish(value) {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      }
+      function fail(err) {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      }
+      /** 服务端已确认字节落盘：立刻放弃等待响应 */
+      function confirm(offset, done) {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try { if (xhrRef) xhrRef.abort(); } catch (e) {}
+        resolve({ offset: offset, done: done });
+      }
+
+      readBytes(ctx.file.slice(from, end)).then(function (buffer) {
+        if (settled) return;
+        if (!buffer || buffer.byteLength !== expected) {
+          log('分片读取异常: 期望 ' + expected + ' 字节，实际 ' +
+              (buffer ? buffer.byteLength : 'null') + ' 字节（' + from + '→' + end + '）');
+          fail(new Error('分片读取失败（请保持页面在前台）'));
+          return;
+        }
+        lastActivity = Date.now();
+
+        pollTimer = setInterval(function () {
+          if (settled || pollBusy) return;
+          pollBusy = true;
+          queryOffset(ctx.query, true).then(function (st) {
+            pollBusy = false;
+            if (settled || !st.ok) return;
+            if (st.offset > from) {
+              lastActivity = Date.now();
+              ctx.onServerProgress(st.offset);
+            }
+            if (st.offset >= end || (st.done && st.offset >= from)) {
+              confirm(st.offset, st.done);
+            }
+          }, function () { pollBusy = false; });
+        }, POLL_MS);
+
+        watchdog = setInterval(function () {
+          if (settled) { clearInterval(watchdog); return; }
+          if (Date.now() - lastActivity > STALL_MS) {
+            clearInterval(watchdog);
+            fail(new Error('stall'));
+          }
+        }, 2000);
+
+        httpRequest({
+          method: 'POST',
+          url: '/upload?' + ctx.query + '&from=' + from + '&to=' + (end - 1) + '&total=' + ctx.file.size,
+          headers: {
+            'X-DevKits-Range': 'bytes ' + from + '-' + (end - 1) + '/' + ctx.file.size,
+            'Content-Range': 'bytes ' + from + '-' + (end - 1) + '/' + ctx.file.size,
+            'Content-Type': 'application/octet-stream'
+          },
+          body: buffer,
+          onCreated: function (xhr) { xhrRef = xhr; },
+          onProgress: function (e) {
+            if (!e.lengthComputable) return;
+            lastActivity = Date.now();
+            ctx.onLocalProgress(from + e.loaded);
+          }
+        }).then(function (xhr) {
+          lastActivity = Date.now();
+          if (xhr.status === 409) { fail(new Error('cancelled')); return; }
+          var data = parseJson(xhr.responseText);
+          if (xhr.status !== 200 || !data) {
+            fail(new Error('HTTP ' + xhr.status + ' ' + brief(xhr.responseText)));
+            return;
+          }
+          var offset = Math.max(0, Number(data.offset) || 0);
+          finish({ offset: offset, done: !!data.done });
+        }, function (e) {
+          fail(new Error(e.message));
+        });
+      }, function (e) {
+        fail(e || new Error('分片读取失败'));
+      });
+    });
+  }
+
+  function sendChunks(file, query, startOffset, ui, resumeNote) {
+    return new Promise(function (resolve) {
+      var total = file.size;
+      var current = startOffset;      // 已确认落盘，下一片从此处开始
+      var chunkSize = FIRST_CHUNK;
+      var retries = 0;
+      var finished = false;
+
+      /**
+       * 进度显示用两个独立的值：
+       *  - target：服务端 / 本机确认过的字节数（会按分片整块跳变）
+       *  - shown ：界面实际显示的字节数（每 120ms 连续增长）
+       * 只有把两者分开，进度条才会平顺推进而不是每片跳一大格。
+       */
+      var flow = {
+        target: startOffset,
+        shown: startOffset,
+        speed: 0,                     // 稳定吞吐（字节/秒）
+        samples: [{ t: Date.now(), bytes: startOffset }],
+        lastAdvance: Date.now(),
+        lastSpeedAt: 0,
+        lastText: 0,
+        lastFrame: Date.now()
+      };
+      var sessionStart = Date.now();
+      var sessionStartBytes = startOffset;
+      var lastLog = 0;
+
+      var ticker = setInterval(frame, 120);
+      function stopTicker() { if (ticker) { clearInterval(ticker); ticker = null; } }
+
+      /** 每片目标耗时 TARGET_CHUNK_MS，据此把分片大小自适应到 256 KiB ~ 8 MiB */
+      function chunkSizeFor(speed) {
+        if (!speed || speed <= 0) return FIRST_CHUNK;
+        return Math.round(clamp(speed * TARGET_CHUNK_MS / 1000, MIN_CHUNK, MAX_CHUNK) / 65536) * 65536;
+      }
+
+      /** 整份文件剩余时间；停滞时不给虚假倒计时 */
+      function etaSeconds() {
+        if (flow.speed <= 0) return -1;
+        if (Date.now() - flow.lastAdvance > 6000) return -1;
+        var left = total - flow.shown;
+        return left > 0 ? left / flow.speed : 0;
+      }
+
+      function paint(state) {
+        ui.update(Math.min(flow.shown, total), total, state || '', flow.speed, etaSeconds());
+      }
+
+      /** 确认字节数增加：更新 target 与速度采样 */
+      function advance(bytes) {
+        bytes = Math.min(Math.max(Number(bytes) || 0, 0), total);
+        if (bytes <= flow.target) return false;
+        var now = Date.now();
+        flow.target = bytes;
+        flow.lastAdvance = now;
+        flow.samples.push({ t: now, bytes: bytes });
+        while (flow.samples.length > 2 && now - flow.samples[0].t > 15000) flow.samples.shift();
+        return true;
+      }
+
+      /** 速度：优先最近 15 秒实测窗口，样本不足时退回本次会话平均值 */
+      function updateSpeed() {
+        var now = Date.now();
+        if (now - flow.lastSpeedAt < 900) return;
+        flow.lastSpeedAt = now;
+        var s = flow.samples, v = 0;
+        if (s.length >= 2) {
+          var span = (s[s.length - 1].t - s[0].t) / 1000;
+          if (span >= 1.5) v = (s[s.length - 1].bytes - s[0].bytes) / span;
+        }
+        if (v <= 0) {
+          var elapsed = (now - sessionStart) / 1000;
+          var moved = flow.target - sessionStartBytes;
+          if (elapsed >= 2 && moved > 0) v = moved / elapsed;
+        }
+        if (v > 0) flow.speed = flow.speed > 0 ? flow.speed * 0.6 + v * 0.4 : v;
+      }
+
+      /**
+       * 让 shown 连续逼近 target：
+       *  - 按实测速率匀速前进（分片之间也不停住）
+       *  - 最多超前已确认值 1.5 秒的量，绝不虚构太远
+       *  - 落后太多时按 1.2 秒时间常数补齐
+       */
+      function frame() {
+        if (finished) { stopTicker(); return; }
+        var now = Date.now();
+        var dt = Math.min(0.5, Math.max(0.016, (now - flow.lastFrame) / 1000));
+        flow.lastFrame = now;
+        updateSpeed();
+
+        if (flow.shown < total) {
+          var predicted = flow.shown + flow.speed * dt;                                       // 按实测速率匀速前进
+          var catchUp = flow.shown + (flow.target - flow.shown) * Math.min(1, dt / 1.2);      // 落后时补齐
+          var ceiling = Math.min(total, flow.target + Math.max(flow.speed * 1.5, 192 * 1024)); // 最多超前 1.5 秒
+          var next = Math.min(ceiling, Math.max(predicted, catchUp));
+          // 只前进不倒退：真实的回退（对齐断点）由 realign 显式重置
+          if (next > flow.shown) flow.shown = Math.min(total, next);
+        }
+        if (now - flow.lastText >= 240) { flow.lastText = now; paint(); }
+      }
+
+      function noteProgress() {
+        var now = Date.now();
+        if (now - lastLog < 5000) return;
+        lastLog = now;
+        log('进度 ' + formatBytes(flow.target) + ' / ' + formatBytes(total) +
+            (flow.speed > 0 ? ' · ' + formatBytes(flow.speed) + '/s' : ''));
+      }
+
+      function complete() {
+        if (finished) return;
+        finished = true;
+        stopTicker();
+        flow.shown = total;
+        ui.update(total, total, '完成');
+        ui.setState('done');
+        ui.note('');
+        log('完成: ' + file.name + ' ' + formatBytes(total));
+        resolve();
+      }
+
+      function giveUp(reason) {
+        if (finished) return;
+        finished = true;
+        stopTicker();
+        ui.setState('fail');
+        ui.note(reason + '。重新选择同一个文件，会从 ' + formatBytes(current) + ' 继续续传');
+        log('放弃: ' + file.name + ' - ' + reason + ' | ' + lastResponse);
+        openDiag();
+        resolve();
+      }
+
+      /** 服务端已完整接收：再确认一次 done（半成品到成品的落盘紧随其后） */
+      function verifyDone(tries) {
+        queryOffset(query, true).then(function (st) {
+          if (st.ok && (st.done || st.offset >= total)) { complete(); return; }
+          if (tries > 0) { setTimeout(function () { verifyDone(tries - 1); }, 500); return; }
+          if (st.ok) { current = Math.max(0, Math.min(st.offset, total)); step(); return; }
+          giveUp('无法确认服务端已收完');
+        });
+      }
+
+      function realign(reason) {
+        retries++;
+        if (retries > MAX_RETRY) { giveUp((reason || '') + '，已停止自动重试'); return; }
+        ui.setState('waiting');
+        ui.note((reason || '正在与服务端对齐断点') + '…');
+        queryOffset(query).then(function (st) {
+          if (st.ok && (st.done || st.offset >= total)) { verifyDone(3); return; }
+          if (!st.ok) {
+            setTimeout(function () { realign('断点查询失败'); }, 2000);
+            return;
+          }
+          current = Math.max(0, Math.min(st.offset, total));
+          // 断点回退：进度值同步归位，速度与采样重新开始
+          flow.shown = current;
+          flow.target = current;
+          flow.samples = [{ t: Date.now(), bytes: current }];
+          flow.speed = 0;
+          flow.lastSpeedAt = 0;
+          flow.lastAdvance = Date.now();
+          sessionStart = Date.now();
+          sessionStartBytes = current;
+          paint('已对齐断点');
+          log('对齐断点: ' + current + ' / ' + total);
+          setTimeout(step, Math.min(600 + retries * 300, 3000));
+        });
+      }
+
+      function step() {
+        if (finished) return;
+        if (current >= total) { verifyDone(3); return; }
+        var from = current;
+        var end = Math.min(from + chunkSize, total);
+        var t0 = Date.now();
+
+        uploadChunk({
+          file: file,
+          query: query,
+          onServerProgress: function (offset) {
+            if (advance(offset)) { paint(); noteProgress(); }
+          },
+          onLocalProgress: function (loader) {
+            // 本机已发出的字节：同样算作进度上限，让片内也有推进感
+            if (advance(loader)) { paint(); noteProgress(); }
+          }
+        }, from, end).then(function (result) {
+          var elapsed = Math.max(1, Date.now() - t0);
+          retries = 0;
+          current = Math.max(0, Math.min(result.offset, total));
+          advance(current);
+          if (result.done) { complete(); return; }
+          if (current <= from) {
+            log('服务端未推进，重新对齐: ' + current);
+            realign('服务端未确认本片数据');
+            return;
+          }
+          ui.setState(null);
+          ui.note(resumeNote || '');
+          log('分片 ' + from + ' → ' + current + '（' + formatBytes(current - from) + '，' +
+              (elapsed / 1000).toFixed(1) + 's）');
+          chunkSize = chunkSizeFor(flow.speed > 0 ? flow.speed : (current - from) * 1000 / elapsed);
+          step();
+        }, function (e) {
+          var msg = e && e.message ? e.message : String(e);
+          log('分片失败 ' + from + ' (' + msg + '，' + Math.round((Date.now() - t0) / 1000) + 's)，正在查询断点…');
+          ui.setState('waiting');
+          ui.note(msg === 'stall'
+            ? '超过 ' + Math.round(STALL_MS / 1000) + ' 秒没有进展，正在查询服务端断点…'
+            : '网络中断或请求超时，正在查询服务端断点…');
+          realign('本次分片未完成');
+        });
+      }
+
+      step();
+    });
+  }
+
+  /** 0 字节文件也需要向服务端登记一次，才能生成最终文件 */
+  function sendEmptyFile(query, ui) {
+    return httpRequest({
+      method: 'POST',
+      url: '/upload?' + query,
+      timeout: 120000,
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: new ArrayBuffer(0)
+    }).then(function (xhr) {
+      var data = parseJson(xhr.responseText);
+      if (xhr.status === 200 && data && data.done) {
+        ui.update(0, 0, '完成');
+        ui.setState('done');
+      } else {
+        ui.update(0, 0, '发送失败');
+        ui.setState('fail');
+        ui.note('响应：HTTP ' + xhr.status + ' ' + brief(xhr.responseText));
+        openDiag();
+      }
+    }, function (e) {
+      ui.update(0, 0, '发送失败');
+      ui.setState('fail');
+      ui.note('网络错误：' + e.message);
+      openDiag();
+    });
+  }
+
+  function upload(file) {
+    var ui = createItem(file);
+    ui.update(0, file.size, '准备上传');
+    log('开始处理: ' + file.name + ' ' + formatBytes(file.size) + ' ' + (file.type || '无 type'));
+    // 包一层 Promise.resolve，让 iOS 上任何同步 API 异常也进入统一的错误提示
+    return Promise.resolve().then(function () {
+      return identityOf(file);
+    }).then(function (query) {
+      return queryOffset(query).then(function (status) {
+        return { query: query, status: status };
+      });
+    }).then(function (ctx) {
+      if (file.size === 0) return sendEmptyFile(ctx.query, ui);
+      var start = Math.max(0, Math.min(ctx.status.offset, file.size));
+      if (ctx.status.done || start >= file.size) {
+        ui.update(file.size, file.size, '已完成');
+        ui.setState('done');
+        return null;
+      }
+      var resumeNote = '';
+      if (start > 0) {
+        ui.update(start, file.size, '续传中');
+        resumeNote = '从 ' + formatBytes(start) + ' 继续续传';
+        ui.note(resumeNote);
+        log(file.name + ' 命中断点 ' + formatBytes(start));
+      }
+      return sendChunks(file, ctx.query, start, ui, resumeNote);
+    }).catch(function (e) {
+      log('未捕获异常: ' + (e && e.stack ? e.stack : e));
+      ui.showLast('发送失败，请重新选择同一个文件重试');
+      ui.setState('fail');
+      ui.note('错误：' + (e && e.message ? e.message : e));
+      openDiag();
+    });
+  }
+
+  /* ---------------------------- 日志复制 ---------------------------- */
+  function logText() {
+    return logLines.join('\n');
+  }
+
+  /** 局域网 http:// 不是安全上下文，navigator.clipboard 通常不可用，必须保留 execCommand 兜底 */
+  function copyText(text) {
+    return new Promise(function (resolve) {
+      if (navigator.clipboard && navigator.clipboard.writeText && window.isSecureContext) {
+        navigator.clipboard.writeText(text).then(function () { resolve(true); },
+          function () { resolve(legacyCopy(text)); });
+        return;
+      }
+      resolve(legacyCopy(text));
+    });
+  }
+
+  function legacyCopy(text) {
+    var ta = null;
+    try {
+      ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '0';
+      ta.style.left = '0';
+      ta.style.width = '1px';
+      ta.style.height = '1px';
+      ta.style.padding = '0';
+      ta.style.border = 'none';
+      ta.style.opacity = '1';
+      ta.style.background = 'transparent';
+      document.body.appendChild(ta);
+      // iOS 必须 focus + setSelectionRange 才真正选中
+      ta.focus();
+      ta.select();
+      if (ta.setSelectionRange) ta.setSelectionRange(0, text.length);
+      var ok = false;
+      try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+      return ok;
+    } catch (e) {
+      return false;
+    } finally {
+      if (ta && ta.parentNode) ta.parentNode.removeChild(ta);
+    }
+  }
+
+  copyBtn.addEventListener('click', function () {
+    var text = logText();
+    if (!text) { copyTip.textContent = '暂无日志'; setTimeout(function () { copyTip.textContent = ''; }, 2000); return; }
+    copyText(text).then(function (ok) {
+      if (ok) {
+        copyTip.textContent = '已复制 ' + text.length + ' 字符';
+        setTimeout(function () { copyTip.textContent = ''; }, 3000);
+        return;
+      }
+      copyTip.textContent = '自动复制被浏览器拦截，请长按日志全选复制';
+      try { window.prompt('长按全选并复制下面的日志', text); } catch (e) {}
+    });
+  });
+
+  clearBtn.addEventListener('click', function () {
+    logLines = [];
+    logEl.textContent = '';
+    copyTip.textContent = '已清空';
+    setTimeout(function () { copyTip.textContent = ''; }, 1500);
+  });
+
+  /* ---------------------------- 文件选择 ---------------------------- */
+  pick.addEventListener('change', function () {
+    var files = Array.prototype.slice.call(pick.files || []);
+    if (!files.length) return;
+    log('选择 ' + files.length + ' 个文件');
+    files.forEach(function (file) {
+      queue = queue.then(function () {
+        return upload(file).catch(function () {});
+      });
+    });
+    // iOS 上过早清空 input 会让后续 File.slice() 失效，等整批结束再清
+    queue = queue.then(function () {
+      try { pick.value = ''; } catch (e) {}
+    });
+  });
+
+  /* ------------------------------ 启动 ------------------------------ */
+  showEnvTip();
+  log('UA: ' + navigator.userAgent);
+  log('页面: ' + location.href + ' | secureContext=' + window.isSecureContext + ' | iOS=' + isIOS());
+})();
 </script>
 </body>
 </html>
